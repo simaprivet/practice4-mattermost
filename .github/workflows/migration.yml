@@ -386,5 +386,3 @@ jobs:
         run: |
           docker rm -fv "mm-mysql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
           rm -rf "${WORK_DIR:-$RUNNER_TEMP/mm-migration}"
-
-The focused UI element is 1 AXWebArea practice4-mattermost/.github/workflows/migration.yml at fix/pgloader-mysql-handshake · simaprivet/practice4-mattermost, URL: github.com/simaprivet/practice4-mattermost/blob/fix/pgloader-mysql-handshake/.github/workflows/migration.yml
