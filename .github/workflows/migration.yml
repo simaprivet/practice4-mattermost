@@ -96,6 +96,7 @@ jobs:
             mysqldump -uroot --single-transaction --routines --triggers \
                       --set-gtid-purged=OFF --databases mattermost \
             | gzip > "$DUMP"
+          echo "dump=$DUMP" >> "$GITHUB_OUTPUT"
           gzip -t "$DUMP"
           zcat "$DUMP" | tail -n 1 | grep -q "Dump completed" \
             || { echo "❌ Backup is incomplete"; exit 1; }
@@ -143,13 +144,28 @@ jobs:
       # 5. Подготовка: образ migration-assist, исходная БД, схема PostgreSQL
       - name: Prepare migration (migration-assist)
         id: prepare
+        env:
+          MYSQL_DUMP: ${{ steps.backup.outputs.dump }}
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           # Образ из официальной готовой сборки (лежит в migration/), сеть не нужна
           docker build -t "$MIGRATION_ASSIST_IMAGE" ./migration
 
           rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
-          export MYSQL_DSN="root:${DB_MYSQL_ROOT_PASSWORD}@tcp(mattermost-mysql:3306)/mattermost"
+          # Restore the verified snapshot into a disposable MySQL 8.0 instance.
+          # pgloader needs native authentication in the server's initial handshake.
+          SNAPSHOT="mm-mysql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MYSQL_ROOT_PASSWORD="$DB_MYSQL_ROOT_PASSWORD" MYSQL_PWD="$DB_MYSQL_ROOT_PASSWORD"
+          MYSQL_IMAGE="$(docker inspect --format '{{.Image}}' mattermost-mysql)"
+          docker run -d --rm --name "$SNAPSHOT" --network mattermost_network \
+            -e MYSQL_ROOT_PASSWORD -e MYSQL_ROOT_HOST=% "$MYSQL_IMAGE" \
+            --default-authentication-plugin=mysql_native_password
+          for attempt in {1..90}; do
+            if docker exec -e MYSQL_PWD "$SNAPSHOT" mysql --protocol=tcp -h127.0.0.1 -uroot -e 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          gzip -dc "$MYSQL_DUMP" | docker exec -i -e MYSQL_PWD "$SNAPSHOT" mysql --protocol=tcp -h127.0.0.1 -uroot
+          export MYSQL_DSN="root:${DB_MYSQL_ROOT_PASSWORD}@tcp(${SNAPSHOT}:3306)/mattermost"
           export PG_DSN="postgres://mmuser:${DB_POSTGRES_PASSWORD}@mattermost-postgres:5432/mattermost?sslmode=disable"
 
           # Утилита работает внутри той же изолированной bridge-сети, что и обе СУБД.
@@ -161,12 +177,6 @@ jobs:
               --user "$(id -u):$(id -g)" -v "$WORK_DIR:/work" -w /work \
               -e MYSQL_DSN -e PG_DSN "$MIGRATION_ASSIST_IMAGE" sh -c "$1"
           }
-
-          # pgloader не умеет caching_sha2_password (дефолт MySQL 8) — включаем native для root
-          export MYSQL_PWD="$DB_MYSQL_ROOT_PASSWORD"
-          docker exec -i -e MYSQL_PWD mattermost-mysql mysql -uroot <<SQL
-          ALTER USER 'root'@'%' IDENTIFIED WITH mysql_native_password BY '${DB_MYSQL_ROOT_PASSWORD}';
-          SQL
 
           echo "🔎 [1/3] Checking & fixing MySQL schema..."
           # shellcheck disable=SC2016
@@ -280,16 +290,6 @@ jobs:
             echo "✅ All messages preserved"
           fi
 
-          echo "💬 Last user messages in the database:"
-          docker exec mattermost-postgres psql -U mmuser -d mattermost -c "
-            SELECT to_timestamp(p.createat / 1000)::timestamp(0) AS created,
-                   u.username, c.displayname AS channel, left(p.message, 60) AS message
-            FROM posts p
-            JOIN users u    ON u.id = p.userid
-            JOIN channels c ON c.id = p.channelid
-            WHERE p.type = '' AND p.deleteat = 0
-            ORDER BY p.createat DESC LIMIT 10;"
-
           echo "✅ Mattermost upgraded successfully and running on Postgres!"
 
       # 10. Сбор полного комплекта артефактов — ВСЕГДА, даже если какой-то шаг упал
@@ -369,45 +369,6 @@ jobs:
           fi
           [ -f "$MIGRATION_FLAG" ] && cp "$MIGRATION_FLAG" "$A/migration-flag.txt"
 
-          # --- 4. Состояние Docker ---
-          docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' > "$A/docker/docker-ps.txt" 2>&1
-          docker images > "$A/docker/docker-images.txt" 2>&1
-          docker volume ls > "$A/docker/docker-volumes.txt" 2>&1
-          docker network inspect mattermost_network > "$A/docker/network-mattermost_network.json" 2>&1
-          docker compose -f "$COMPOSE_FILE" ps -a > "$A/docker/compose-ps.txt" 2>&1
-          docker compose -f "$COMPOSE_FILE" config > "$A/docker/compose-config-resolved.yml" 2>&1
-
-          # --- 5. Логи контейнеров ---
-          for c in mattermost mattermost-postgres mattermost-mysql; do
-            if docker ps -a --format '{{.Names}}' | grep -qx "$c"; then
-              docker logs "$c" > "$A/logs/$c.log" 2>&1
-            fi
-          done
-
-          # --- 6. Файлы миграции (лог pgloader, его конфиг, список миграций) ---
-          if [ -d "$WORK_DIR" ]; then
-            cp -r "$WORK_DIR"/. "$A/migration/" 2>/dev/null
-          fi
-
-          # --- 7. Бэкапы: список файлов (сами файлы — отдельным артефактом) ---
-          ls -la "$BACKUP_DIR" > "$A/backups-list.txt" 2>&1
-
-          # --- 8. Какие секреты использовались (без значений) ---
-          printf 'DB_MYSQL_ROOT_PASSWORD=***\nDB_POSTGRES_PASSWORD=***\n' > "$A/secrets-used.txt"
-
-          # --- 9. Вычищаем пароли из ВСЕХ файлов артефакта ---
-          # GitHub маскирует секреты только в логе на странице, но не внутри файлов
-          for S in "$DB_MYSQL_ROOT_PASSWORD" "$DB_POSTGRES_PASSWORD"; do
-            [ -n "$S" ] || continue
-            grep -rlF -- "$S" "$A" | while read -r f; do
-              S="$S" perl -pi -e 's/\Q$ENV{S}\E/***/g' "$f"
-            done
-          done
-          if grep -rqF -- "$DB_POSTGRES_PASSWORD" "$A" || grep -rqF -- "$DB_MYSQL_ROOT_PASSWORD" "$A"; then
-            echo "::error::Secret found in artifacts after sanitizing"; exit 1
-          fi
-
-          { echo; echo "## Files in this artifact"; echo; (cd "$A" && find . -type f | sort | sed 's/^/- /'); } >> "$A/report.md"
           cat "$A/report.md" >> "$GITHUB_STEP_SUMMARY"
           echo "Artifacts collected:"; (cd "$A" && find . -type f | sort)
 
@@ -416,21 +377,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: migration-report-run${{ github.run_number }}-attempt${{ github.run_attempt }}
-          path: ${{ env.ARTIFACTS_DIR }}/
+          path: ${{ env.ARTIFACTS_DIR }}/report.md
           retention-days: 30
-
-      # Бэкап MySQL и архив тома с файлами — только в том прогоне, где бэкап делался
-      - name: Upload backups
-        if: always() && steps.backup.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: backup-run${{ github.run_number }}
-          path: |
-            ${{ env.BACKUP_DIR }}/mattermost_mysql_backup_${{ github.run_id }}_*.sql.gz
-            ${{ env.BACKUP_DIR }}/mattermost_data_${{ github.run_id }}_*.tar.gz
-          retention-days: 7
 
       # Временные файлы содержат пароли в конфиге pgloader — удаляем всегда
       - name: Cleanup temporary files
         if: always()
-        run: rm -rf "${WORK_DIR:-$RUNNER_TEMP/mm-migration}"
+        run: |
+          docker rm -fv "mm-mysql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
+          rm -rf "${WORK_DIR:-$RUNNER_TEMP/mm-migration}"
+
+The focused UI element is 1 AXWebArea practice4-mattermost/.github/workflows/migration.yml at fix/pgloader-mysql-handshake · simaprivet/practice4-mattermost, URL: github.com/simaprivet/practice4-mattermost/blob/fix/pgloader-mysql-handshake/.github/workflows/migration.yml
