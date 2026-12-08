@@ -96,6 +96,7 @@ jobs:
             mysqldump -uroot --single-transaction --routines --triggers \
                       --set-gtid-purged=OFF --databases mattermost \
             | gzip > "$DUMP"
+          echo "dump=$DUMP" >> "$GITHUB_OUTPUT"
           gzip -t "$DUMP"
           zcat "$DUMP" | tail -n 1 | grep -q "Dump completed" \
             || { echo "❌ Backup is incomplete"; exit 1; }
@@ -143,13 +144,28 @@ jobs:
       # 5. Подготовка: образ migration-assist, исходная БД, схема PostgreSQL
       - name: Prepare migration (migration-assist)
         id: prepare
+        env:
+          MYSQL_DUMP: ${{ steps.backup.outputs.dump }}
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           # Образ из официальной готовой сборки (лежит в migration/), сеть не нужна
           docker build -t "$MIGRATION_ASSIST_IMAGE" ./migration
 
           rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
-          export MYSQL_DSN="root:${DB_MYSQL_ROOT_PASSWORD}@tcp(mattermost-mysql:3306)/mattermost"
+          # Restore the verified snapshot into a disposable MySQL 8.0 instance.
+          # pgloader needs native authentication in the server's initial handshake.
+          SNAPSHOT="mm-mysql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MYSQL_ROOT_PASSWORD="$DB_MYSQL_ROOT_PASSWORD" MYSQL_PWD="$DB_MYSQL_ROOT_PASSWORD"
+          MYSQL_IMAGE="$(docker inspect --format '{{.Image}}' mattermost-mysql)"
+          docker run -d --rm --name "$SNAPSHOT" --network mattermost_network \
+            -e MYSQL_ROOT_PASSWORD -e MYSQL_ROOT_HOST=% "$MYSQL_IMAGE" \
+            --default-authentication-plugin=mysql_native_password
+          for attempt in {1..90}; do
+            if docker exec -e MYSQL_PWD "$SNAPSHOT" mysql --protocol=tcp -h127.0.0.1 -uroot -e 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          gzip -dc "$MYSQL_DUMP" | docker exec -i -e MYSQL_PWD "$SNAPSHOT" mysql --protocol=tcp -h127.0.0.1 -uroot
+          export MYSQL_DSN="root:${DB_MYSQL_ROOT_PASSWORD}@tcp(${SNAPSHOT}:3306)/mattermost"
           export PG_DSN="postgres://mmuser:${DB_POSTGRES_PASSWORD}@mattermost-postgres:5432/mattermost?sslmode=disable"
 
           # Утилита работает внутри той же изолированной bridge-сети, что и обе СУБД.
@@ -161,12 +177,6 @@ jobs:
               --user "$(id -u):$(id -g)" -v "$WORK_DIR:/work" -w /work \
               -e MYSQL_DSN -e PG_DSN "$MIGRATION_ASSIST_IMAGE" sh -c "$1"
           }
-
-          # pgloader не умеет caching_sha2_password (дефолт MySQL 8) — включаем native для root
-          export MYSQL_PWD="$DB_MYSQL_ROOT_PASSWORD"
-          docker exec -i -e MYSQL_PWD mattermost-mysql mysql -uroot <<SQL
-          ALTER USER 'root'@'%' IDENTIFIED WITH mysql_native_password BY '${DB_MYSQL_ROOT_PASSWORD}';
-          SQL
 
           echo "🔎 [1/3] Checking & fixing MySQL schema..."
           # shellcheck disable=SC2016
@@ -433,4 +443,6 @@ jobs:
       # Временные файлы содержат пароли в конфиге pgloader — удаляем всегда
       - name: Cleanup temporary files
         if: always()
-        run: rm -rf "${WORK_DIR:-$RUNNER_TEMP/mm-migration}"
+        run: |
+          docker rm -fv "mm-mysql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
+          rm -rf "${WORK_DIR:-$RUNNER_TEMP/mm-migration}"
