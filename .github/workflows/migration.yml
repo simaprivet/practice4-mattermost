@@ -290,16 +290,6 @@ jobs:
             echo "✅ All messages preserved"
           fi
 
-          echo "💬 Last user messages in the database:"
-          docker exec mattermost-postgres psql -U mmuser -d mattermost -c "
-            SELECT to_timestamp(p.createat / 1000)::timestamp(0) AS created,
-                   u.username, c.displayname AS channel, left(p.message, 60) AS message
-            FROM posts p
-            JOIN users u    ON u.id = p.userid
-            JOIN channels c ON c.id = p.channelid
-            WHERE p.type = '' AND p.deleteat = 0
-            ORDER BY p.createat DESC LIMIT 10;"
-
           echo "✅ Mattermost upgraded successfully and running on Postgres!"
 
       # 10. Сбор полного комплекта артефактов — ВСЕГДА, даже если какой-то шаг упал
@@ -379,45 +369,6 @@ jobs:
           fi
           [ -f "$MIGRATION_FLAG" ] && cp "$MIGRATION_FLAG" "$A/migration-flag.txt"
 
-          # --- 4. Состояние Docker ---
-          docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' > "$A/docker/docker-ps.txt" 2>&1
-          docker images > "$A/docker/docker-images.txt" 2>&1
-          docker volume ls > "$A/docker/docker-volumes.txt" 2>&1
-          docker network inspect mattermost_network > "$A/docker/network-mattermost_network.json" 2>&1
-          docker compose -f "$COMPOSE_FILE" ps -a > "$A/docker/compose-ps.txt" 2>&1
-          docker compose -f "$COMPOSE_FILE" config > "$A/docker/compose-config-resolved.yml" 2>&1
-
-          # --- 5. Логи контейнеров ---
-          for c in mattermost mattermost-postgres mattermost-mysql; do
-            if docker ps -a --format '{{.Names}}' | grep -qx "$c"; then
-              docker logs "$c" > "$A/logs/$c.log" 2>&1
-            fi
-          done
-
-          # --- 6. Файлы миграции (лог pgloader, его конфиг, список миграций) ---
-          if [ -d "$WORK_DIR" ]; then
-            cp -r "$WORK_DIR"/. "$A/migration/" 2>/dev/null
-          fi
-
-          # --- 7. Бэкапы: список файлов (сами файлы — отдельным артефактом) ---
-          ls -la "$BACKUP_DIR" > "$A/backups-list.txt" 2>&1
-
-          # --- 8. Какие секреты использовались (без значений) ---
-          printf 'DB_MYSQL_ROOT_PASSWORD=***\nDB_POSTGRES_PASSWORD=***\n' > "$A/secrets-used.txt"
-
-          # --- 9. Вычищаем пароли из ВСЕХ файлов артефакта ---
-          # GitHub маскирует секреты только в логе на странице, но не внутри файлов
-          for S in "$DB_MYSQL_ROOT_PASSWORD" "$DB_POSTGRES_PASSWORD"; do
-            [ -n "$S" ] || continue
-            grep -rlF -- "$S" "$A" | while read -r f; do
-              S="$S" perl -pi -e 's/\Q$ENV{S}\E/***/g' "$f"
-            done
-          done
-          if grep -rqF -- "$DB_POSTGRES_PASSWORD" "$A" || grep -rqF -- "$DB_MYSQL_ROOT_PASSWORD" "$A"; then
-            echo "::error::Secret found in artifacts after sanitizing"; exit 1
-          fi
-
-          { echo; echo "## Files in this artifact"; echo; (cd "$A" && find . -type f | sort | sed 's/^/- /'); } >> "$A/report.md"
           cat "$A/report.md" >> "$GITHUB_STEP_SUMMARY"
           echo "Artifacts collected:"; (cd "$A" && find . -type f | sort)
 
@@ -426,19 +377,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: migration-report-run${{ github.run_number }}-attempt${{ github.run_attempt }}
-          path: ${{ env.ARTIFACTS_DIR }}/
+          path: ${{ env.ARTIFACTS_DIR }}/report.md
           retention-days: 30
-
-      # Бэкап MySQL и архив тома с файлами — только в том прогоне, где бэкап делался
-      - name: Upload backups
-        if: always() && steps.backup.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: backup-run${{ github.run_number }}
-          path: |
-            ${{ env.BACKUP_DIR }}/mattermost_mysql_backup_${{ github.run_id }}_*.sql.gz
-            ${{ env.BACKUP_DIR }}/mattermost_data_${{ github.run_id }}_*.tar.gz
-          retention-days: 7
 
       # Временные файлы содержат пароли в конфиге pgloader — удаляем всегда
       - name: Cleanup temporary files
@@ -446,3 +386,5 @@ jobs:
         run: |
           docker rm -fv "mm-mysql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null 2>&1 || true
           rm -rf "${WORK_DIR:-$RUNNER_TEMP/mm-migration}"
+
+The focused UI element is 1 AXWebArea practice4-mattermost/.github/workflows/migration.yml at fix/pgloader-mysql-handshake · simaprivet/practice4-mattermost, URL: github.com/simaprivet/practice4-mattermost/blob/fix/pgloader-mysql-handshake/.github/workflows/migration.yml
